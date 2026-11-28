@@ -208,6 +208,13 @@ def _rows(detail: dict) -> dict[str, str]:
     return found
 
 
+def _row_names(rows: dict[str, str]) -> str:
+    """The titles of a detail's rows, for an error a user can paste into an issue: never their values, and digits
+    masked, since a title may be a date or a reference."""
+    names = [re.sub(r"\d", "#", _text(title, 30)) for title in rows if title.strip()]
+    return ", ".join(names[:15]) or "none"
+
+
 def _isin(detail: dict, event: dict | None = None) -> str:
     """The security of a detail: its header's instrument link, else the event's logo (logos/<ISIN>/v2)."""
     found = _header_isin(detail)
@@ -272,7 +279,7 @@ def trade_rows(events: list[dict], details: dict[str, dict], salt: str, known: d
         if kind_of_event == TRANSFER_IN:
             price = ""  # priced by price_transfers from the position's average buy-in
         if units is None or price is None:
-            raise BankSyncError(f"Trade Republic sent a {_text(kind_of_event, 60)} without units or price; nothing was imported")
+            raise BankSyncError(f"Trade Republic sent a {_text(kind_of_event, 60)} without units or price (rows: {_row_names(rows)}); nothing was imported")
         quantity = _detail_number(units, "number of units")
         buy_only = kind_of_event in BUY_ONLY_EVENTS
         raw_amount = (e.get("amount") or {}).get("value")

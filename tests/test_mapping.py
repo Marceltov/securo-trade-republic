@@ -292,6 +292,19 @@ class Trades(unittest.TestCase):
         with self.assertRaises(c.BankSyncError):
             m.trade_rows([trade_event("o", "ORDER_EXECUTED")], {"o": detail}, SALT)
 
+    def test_unknown_layout_names_its_rows_without_values(self):
+        detail = old_detail("2", "50,00", "1,00")
+        for r in detail["sections"][2]["data"]:
+            if r["title"] == "Anteile":
+                r["title"] = "Stück am 01.02."
+        with self.assertRaises(c.BankSyncError) as caught:
+            m.trade_rows([trade_event("o", "ORDER_EXECUTED")], {"o": detail}, SALT)
+        message = str(caught.exception)
+        self.assertIn("Stück am ##.##.", message)
+        self.assertIn("Aktienkurs", message)
+        self.assertNotIn("50,00", message)
+        self.assertNotIn("1,00", message)
+
     def test_trade_detail_without_isin_fails(self):
         detail = new_detail("1", "10,00")
         detail["sections"][0]["action"] = None

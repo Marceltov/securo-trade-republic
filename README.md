@@ -1,6 +1,6 @@
 # Trade Republic for Securo
 
-A read-only [Securo](https://github.com/securo-finance/securo) plugin (Securo 0.20.0 or later) for a Trade Republic account:
+A read-only [Securo](https://github.com/securo-finance/securo) plugin (Securo 0.23.0 or later) for a Trade Republic account:
 
 - **Cash account** with its balance and transactions from the Trade Republic timeline, with the merchant or counterparty as payee (card payments, transfers, interest, dividends, savings plan executions). Booked and pending entries are imported; cancelled, deleted and hidden ones are not.
 - **Depot positions** as holdings: ISIN, name, units, the current price from Trade Republic and the amount invested (units × average buy-in).
@@ -49,7 +49,7 @@ No FinTS registration is needed: Trade Republic has no FinTS, and the plugin use
 
 ## Pending entries
 
-A pending entry keeps its ID when Trade Republic books it, so Securo turns the row booked in place. An entry Trade Republic cancels leaves the timeline; Securo removes its row only for a plugin that declares a complete feed, which this one can from the Securo release with [securo#1728](https://github.com/securo-finance/securo/pull/1728); with [securo#1772](https://github.com/securo-finance/securo/pull/1772) the row goes on the next sync rather than a week later (both merged, not yet released). On Securo 0.21.0 and older, a cancelled pending entry stays until you delete it.
+A pending entry keeps its ID when Trade Republic books it, so Securo turns the row booked in place. An entry Trade Republic cancels leaves the timeline; Securo removes its row on the next sync, because the plugin declares a complete feed ([securo#1728](https://github.com/securo-finance/securo/pull/1728), [securo#1772](https://github.com/securo-finance/securo/pull/1772)): every sync returns every timeline entry from Securo's `since` on, pending ones included, and Securo only removes pending rows dated inside that window.
 
 ## Safety
 

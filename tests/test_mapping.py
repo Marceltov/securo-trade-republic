@@ -253,7 +253,55 @@ def old_detail(units, price, fee, isin=ISIN):
     }
 
 
+def round_up_detail(transaktion, isin=ISIN):
+    """An older round-up layout: units and price in one Transaktion row, "<units> x  <price>", without an info page."""
+    return {
+        "id": "d",
+        "sections": [
+            header(isin),
+            {
+                "title": "Übersicht",
+                "type": "table",
+                "data": [row("Round up", "Abgeschlossen"), row("Angefallen", f"3,00{NB}€"), row("Transaktion", transaktion), row("Gebühr", "Kostenlos")],
+            },
+            DOCUMENTS,
+        ],
+    }
+
+
+def share_price_detail(units, price, isin=ISIN):
+    """An older savings-plan layout: the price in a row named Anteilspreis."""
+    return {
+        "id": "d",
+        "sections": [
+            header(isin),
+            {"title": "Übersicht", "type": "table", "data": [row("Status", "Ausgeführt"), row("Orderart", "Sparplan")]},
+            {"title": "Transaktion", "type": "table", "data": [row("Anteile", units), row("Anteilspreis", f"{price}{NB}€"), row("Gebühr", "Gratis")]},
+            DOCUMENTS,
+        ],
+    }
+
+
 class Trades(unittest.TestCase):
+    def test_older_round_up_reads_units_and_price_from_the_transaktion_row(self):
+        detail = round_up_detail(f"0.107143 x  28,00{NB}€")
+        t = m.trade_rows([trade_event("r", "SPARE_CHANGE_AGGREGATE", -3.0)], {"r": detail}, SALT)[ISIN][0]
+        self.assertEqual((t["kind"], t["quantity"], t["price"], t["fee"]), ("buy", "0.107143", "28", "0.00"))
+
+    def test_transaktion_row_with_a_multiplication_sign_and_german_units(self):
+        detail = round_up_detail(f"1,5 ×  1.234,50{NB}€")  # noqa: RUF001, Trade Republic writes a multiplication sign
+        t = m.trade_rows([trade_event("r", "SPARE_CHANGE_AGGREGATE", -1851.75)], {"r": detail}, SALT)[ISIN][0]
+        self.assertEqual((t["quantity"], t["price"]), ("1.5", "1234.5"))
+
+    def test_transaktion_row_without_a_price_still_fails(self):
+        with self.assertRaises(c.BankSyncError):
+            m.trade_rows([trade_event("r", "SPARE_CHANGE_AGGREGATE", -3.0)], {"r": round_up_detail(f"3,00{NB}€")}, SALT)
+
+    def test_older_savings_plan_reads_the_anteilspreis(self):
+        detail = share_price_detail("0,0125", "80,00")
+        t = m.trade_rows([trade_event("s", "SAVINGS_PLAN_INVOICE_CREATED", -1.0)], {"s": detail}, SALT)[ISIN][0]
+        self.assertEqual((t["kind"], t["quantity"], t["price"], t["fee"]), ("buy", "0.0125", "80", "0.00"))
+
     def test_order_becomes_a_buy_on_its_execution_day(self):
         trades = m.trade_rows([trade_event("o", "ORDER_EXECUTED", -101.0)], {"o": old_detail("2", "50,00", "1,00")}, SALT)
         self.assertEqual(list(trades), [ISIN])

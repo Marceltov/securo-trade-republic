@@ -208,6 +208,19 @@ def _rows(detail: dict) -> dict[str, str]:
     return found
 
 
+_UNITS_TIMES_PRICE = re.compile(r"^\s*(?P<units>[0-9][0-9.,]*)\s*[x\u00d7]\s*(?P<price>\S.*)$")
+
+
+def _units_and_price(transaktion: str | None, units: str | None, price: str | None) -> tuple[str | None, str | None]:
+    """Units and price from a Transaktion row that holds both, "<units> x  <price>", as older round-ups and Saveback
+    show it without an info page. Its units are written with a decimal point ("0.208318"), unlike the other rows."""
+    match = _UNITS_TIMES_PRICE.match(transaktion or "")
+    if not match:
+        return units, price
+    found_units = match["units"] if "," in match["units"] else match["units"].replace(".", ",")
+    return units or found_units, price or match["price"]
+
+
 def _row_names(rows: dict[str, str]) -> str:
     """The titles of a detail's rows, for an error a user can paste into an issue: never their values, and digits
     masked, since a title may be a date or a reference."""
@@ -275,7 +288,9 @@ def trade_rows(events: list[dict], details: dict[str, dict], salt: str, known: d
             raise BankSyncError("Trade Republic sent a trade without its security; nothing was imported")
         rows = _rows(detail)
         units = rows.get("Aktien") or rows.get("Anteile") or rows.get("Shares")
-        price = rows.get("Aktienkurs") or rows.get("Kurs") or rows.get("Price")
+        price = rows.get("Aktienkurs") or rows.get("Kurs") or rows.get("Anteilspreis") or rows.get("Price")
+        if units is None or price is None:
+            units, price = _units_and_price(rows.get("Transaktion"), units, price)
         if kind_of_event == TRANSFER_IN:
             price = ""  # priced by price_transfers from the position's average buy-in
         if units is None or price is None:

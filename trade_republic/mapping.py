@@ -258,8 +258,13 @@ def event_type(event) -> str:
 
 
 def adds_shares(event) -> bool:
-    """A stock split or bonus shares: units of the same security added, at no cost."""
-    return event_type(event) in SHARES_ADDED_EVENTS and isinstance(event, dict) and event.get("subtitle") in SHARES_ADDED_SUBTITLES
+    """A stock split or bonus shares: units of the same security added, at no cost.
+
+    Some splits come without an eventType (Netflix's of 2025, pytr's
+    tests/events/aktiensplit_no_eventType.json): then the subtitle alone
+    decides, as in pytr's subtitle_event_type_mapping.
+    """
+    return isinstance(event, dict) and event_type(event) in SHARES_ADDED_EVENTS | {""} and event.get("subtitle") in SHARES_ADDED_SUBTITLES
 
 
 def moves_units(event) -> bool:

@@ -574,6 +574,21 @@ class SharesAdded(unittest.TestCase):
                 trades = m.trade_rows([split_event("x", event_type, subtitle)], {"x": split_detail("49.000000", subtitle)}, SALT)
                 self.assertEqual([(t["kind"], t["quantity"], t["price"]) for t in trades[ISIN]], [("buy", "49", "0")])
 
+    def test_a_split_without_an_event_type_is_read_by_its_subtitle(self):
+        # pytr's tests/events/aktiensplit_no_eventType.json: no eventType, the header's icon a plain string.
+        event = split_event("x")
+        del event["eventType"], event["hidden"], event["deleted"]
+        detail = split_detail("2.700000")
+        detail["sections"][0]["data"]["icon"] = f"logos/{ISIN}/v2"
+        trades = m.trade_rows([trade_event("b", "ORDER_EXECUTED", -30.0), event], {"b": old_detail("0,3", "100,00", "0"), "x": detail}, SALT)
+        m.check_trades_add_up([{"isin": ISIN, "quantity": "3"}], trades, [event])
+        self.assertIn(("buy", "2.7", "0"), [(t["kind"], t["quantity"], t["price"]) for t in trades[ISIN]])
+
+    def test_a_typeless_event_with_another_subtitle_is_not_a_split(self):
+        event = split_event("x", subtitle="Reverse Split")
+        del event["eventType"]
+        self.assertFalse(m.adds_shares(event))
+
     def test_cancelled_bonus_shares_are_not_a_trade(self):
         trades = m.trade_rows(
             [split_event("x", "SSP_CORPORATE_ACTION_ACTIVITY", "Bonusaktien")], {"x": split_detail("2.0", "Bonusaktien", status="canceled")}, SALT

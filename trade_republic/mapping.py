@@ -164,6 +164,13 @@ UNIT_EVENTS_REFUSED = frozenset(
 # (no price: see price_transfers) and free shares Trade Republic gave.
 TRANSFER_IN = "SSP_SECURITIES_TRANSFER_INCOMING"
 ACTIVITY_TRADE_EVENTS = frozenset({TRANSFER_IN, "STOCK_PERK_REFUNDED"})
+# A corporate action paid in shares of the same security, one per layout pytr
+# knows (its tests/events/aktiensplit*.json and bonusaktien*.json): a stock
+# split or bonus shares. Only these subtitles: a spin-off adds units of
+# another security, a reverse split or exchange removes units as well.
+SHARES_ADDED_EVENTS = frozenset({"SSP_CORPORATE_ACTION_NO_CASH", "SSP_CORPORATE_ACTION_INVOICE_SHARES", "SSP_CORPORATE_ACTION_ACTIVITY"})
+SHARES_ADDED_SUBTITLES = frozenset({"Aktiensplit", "Bonusaktien"})
+SHARES_ADDED = "Aktien hinzugefügt"
 ISIN_IN_ICON = re.compile(r"logos/([A-Z]{2}[A-Z0-9]{9}[0-9])/")
 # Bought for you (Saveback, round-ups): a buy whatever the sign of its amount.
 BUY_ONLY_EVENTS = (
@@ -245,6 +252,36 @@ def _header_isin(detail: dict) -> str:
     return ""
 
 
+def event_type(event) -> str:
+    """An event's type in capitals: older events write it in small letters (ssp_corporate_action_invoice_shares)."""
+    return str(event.get("eventType") or "").upper() if isinstance(event, dict) else ""
+
+
+def adds_shares(event) -> bool:
+    """A stock split or bonus shares: units of the same security added, at no cost."""
+    return event_type(event) in SHARES_ADDED_EVENTS and isinstance(event, dict) and event.get("subtitle") in SHARES_ADDED_SUBTITLES
+
+
+def moves_units(event) -> bool:
+    """Whether an event is one this plugin maps to a trade, and so reads in detail."""
+    return (
+        isinstance(event, dict)
+        and (event_type(event) in TRADE_EVENTS | ACTIVITY_TRADE_EVENTS or adds_shares(event))
+        and event.get("status") in ("EXECUTED", None)
+        and not event.get("deleted")
+        and not event.get("hidden")
+    )
+
+
+def _canceled(detail: dict) -> bool:
+    """A detail whose header says it was cancelled: Trade Republic lists cancelled bonus shares beside the booked ones."""
+    for section in detail.get("sections") or [] if isinstance(detail, dict) else []:
+        if isinstance(section, dict) and section.get("type") == "header":
+            data = section.get("data")
+            return isinstance(data, dict) and str(data.get("status") or "").lower() in ("canceled", "cancelled")
+    return False
+
+
 def trade_id(salt: str, event_id) -> str:
     return _digest(salt, "tr-trade-", event_id)
 
@@ -264,16 +301,10 @@ def trade_rows(events: list[dict], details: dict[str, dict], salt: str, known: d
     known = known or {}
     seen = set()
     for e in events:
-        kind_of_event = e.get("eventType") if isinstance(e, dict) else None
-        if kind_of_event in UNIT_EVENTS_REFUSED:
+        kind_of_event = event_type(e)
+        if kind_of_event in UNIT_EVENTS_REFUSED and not adds_shares(e):
             raise BankSyncError(f"Trade Republic sent a {_text(kind_of_event, 60)} event, which this plugin cannot map yet; nothing was imported")
-        if (
-            kind_of_event not in TRADE_EVENTS | ACTIVITY_TRADE_EVENTS
-            or e.get("status") not in ("EXECUTED", None)
-            or e.get("deleted")
-            or e.get("hidden")
-            or e["id"] in seen
-        ):
+        if not moves_units(e) or e["id"] in seen:
             continue
         seen.add(e["id"])
         remembered_trade = known.get(trade_id(salt, e["id"]))
@@ -287,6 +318,11 @@ def trade_rows(events: list[dict], details: dict[str, dict], salt: str, known: d
         if not isin:
             raise BankSyncError("Trade Republic sent a trade without its security; nothing was imported")
         rows = _rows(detail)
+        if adds_shares(e):
+            if _canceled(detail):
+                continue
+            _add_shares(trades, isin, e, rows, salt)
+            continue
         units = rows.get("Aktien") or rows.get("Anteile") or rows.get("Shares")
         price = rows.get("Aktienkurs") or rows.get("Kurs") or rows.get("Anteilspreis") or rows.get("Price")
         if units is None or price is None:
@@ -317,6 +353,33 @@ def trade_rows(events: list[dict], details: dict[str, dict], salt: str, known: d
     for rows in trades.values():
         _round_units(rows)
     return trades
+
+
+def _add_shares(trades: dict[str, list[dict]], isin: str, event: dict, rows: dict[str, str], salt: str) -> None:
+    """A stock split or bonus shares as a buy of the units added at a price of 0.
+
+    Securo's contract knows only buys and sells. Under its weighted average
+    a buy at 0 is what a split is: the units grow, the cost basis stays, the
+    average price falls by the split's ratio, and later sales realize the
+    same gain. Trade Republic's row holds the units added, not the new total
+    ("Aktien hinzugefügt": 9 times the units held, for a 10-for-1 split).
+    """
+    added = rows.get(SHARES_ADDED)
+    if added is None or "Aktien entfernt" in rows:
+        raise BankSyncError(f"Trade Republic sent a {_text(event_type(event), 60)} without units added (rows: {_row_names(rows)}); nothing was imported")
+    quantity = _detail_number(added, "number of units")
+    if quantity <= 0:
+        raise BankSyncError(f"Trade Republic sent a {_text(event_type(event), 60)} without units added; nothing was imported")
+    trades.setdefault(isin, []).append(
+        {
+            "external_id": trade_id(salt, event["id"]),
+            "kind": "buy",
+            "date": _day(event.get("timestamp")).isoformat(),
+            "quantity": quantity,
+            "price": "0",
+            "fee": "0.00",
+        }
+    )
 
 
 def _round_units(rows: list[dict]) -> None:
@@ -417,12 +480,25 @@ def closed_holding_rows(trades: dict[str, list[dict]], events: list[dict], salt:
     return rows
 
 
-def check_trades_add_up(holdings: list[dict], trades: dict[str, list[dict]]) -> None:
+def _other_events(isin: str, events: list[dict]) -> str:
+    """The types and subtitles of the events about `isin` that are not trades here, for an error a user can paste
+    into an issue: no amounts, and digits masked."""
+    seen = []
+    for e in events or []:
+        if not isinstance(e, dict) or moves_units(e) or f"logos/{isin}/" not in str(e.get("icon") or ""):
+            continue
+        name = re.sub(r"\d", "#", f"{_text(event_type(e), 60) or 'no type'} ({_text(e.get('subtitle'), 40) or 'no subtitle'})")
+        if name not in seen:
+            seen.append(name)
+    return ", ".join(sorted(seen)[:12]) or "none"
+
+
+def check_trades_add_up(holdings: list[dict], trades: dict[str, list[dict]], events: list[dict] | None = None) -> None:
     """Each position's buys minus sells must give its units, as Securo checks them.
 
     Securo drops a set that doesn't add up with only a log line; failing here
-    names the position instead, so an event this plugin does not map yet
-    (a transfer, a bonus share) is seen.
+    names the position instead, and the other events about it in `events`
+    (timeline and activity log), so an event this plugin does not map yet is seen.
     """
     for holding in holdings:
         rows = trades.get(holding["isin"], [])
@@ -432,7 +508,8 @@ def check_trades_add_up(holdings: list[dict], trades: dict[str, list[dict]]) -> 
         if abs(position - target) > max(Decimal("0.0001"), largest * Decimal("0.000001")):
             raise BankSyncError(
                 f"the trades of {holding['isin']} do not add up to its units in Trade Republic "
-                "(an event type this plugin does not map yet?); nothing was imported"
+                f"(an event type this plugin does not map yet? its other events: {_other_events(holding['isin'], events)}); "
+                "nothing was imported"
             )
 
 

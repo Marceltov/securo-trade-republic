@@ -8,7 +8,7 @@ decision-makers: Marcel Bruckner
 
 ## Context and Problem Statement
 
-A stock split (Netflix, 10-for-1, November 2025) or bonus shares add units to a position without any money moving. Trade Republic lists them in the activity log as a corporate action (`SSP_CORPORATE_ACTION_NO_CASH`, older `ssp_corporate_action_invoice_shares`, `SSP_CORPORATE_ACTION_ACTIVITY`; subtitle `Aktiensplit` or `Bonusaktien`) whose detail holds the units added (`Aktien hinzugefügt`), not the new total. Up to 0.3.2 the plugin read none of them, so such a held position's trades did not add up to its units and the whole sync failed (issue #11). ADR 0001 assumed Trade Republic doesn't list splits; it does.
+A stock split (Netflix, 10-for-1, November 2025) or bonus shares add units to a position without any money moving. Trade Republic lists them in the activity log as a corporate action (`SSP_CORPORATE_ACTION_NO_CASH`, older `ssp_corporate_action_invoice_shares`, `SSP_CORPORATE_ACTION_ACTIVITY`, or no eventType at all as Netflix's split; subtitle `Aktiensplit` or `Bonusaktien`) whose detail holds the units added (`Aktien hinzugefügt`), not the new total. Up to 0.3.2 the plugin read none of them, so such a held position's trades did not add up to its units and the whole sync failed (issue #11). ADR 0001 assumed Trade Republic doesn't list splits; it does.
 
 Securo's own ledger has a `split` kind, but its plugin contract (`Trade.kind`, up to Securo 0.25.0) takes only `buy` and `sell`, and a synced holding can't hold a split.
 

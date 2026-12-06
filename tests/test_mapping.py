@@ -506,3 +506,124 @@ class Activity(unittest.TestCase):
             SALT,
         )
         self.assertEqual(m.closed_holding_rows(trades, [], SALT, held=set()), [])
+
+
+def split_event(id_, event_type="SSP_CORPORATE_ACTION_NO_CASH", subtitle="Aktiensplit", isin=ISIN, ts="2020-06-01T06:00:00.000+0000"):
+    """An activity log entry for a corporate action paid in shares, as pytr's tests/events/aktiensplit2.json shows it."""
+    return {
+        "id": id_,
+        "timestamp": ts,
+        "title": "Example Inc.",
+        "icon": f"logos/{isin}/v2",
+        "subtitle": subtitle,
+        "action": {"type": "timelineDetail", "payload": id_},
+        "eventType": event_type,
+        "hidden": False,
+        "deleted": False,
+        "source": "timelineActivity",
+    }
+
+
+def split_detail(added, kind="Aktiensplit", isin=ISIN, status="executed", removed=None):
+    """Its detail: no instrument link in the header, the units added in an "Aktien hinzugefügt" row, with a decimal point."""
+    data = [row("Status", "Ausgeführt"), row("Orderart", kind), row("Wertpapier", "Example Inc.")]
+    if removed is not None:
+        data.append(row("Aktien entfernt", removed))
+    data.append(row("Aktien hinzugefügt", added))
+    return {
+        "id": "d",
+        "sections": [
+            {
+                "title": "Du hast Aktien aus einer Kapitalmaßnahme erhalten",
+                "type": "header",
+                "data": {"icon": {"asset": f"logos/{isin}/v2", "badge": None}, "status": status},
+            },
+            {"title": "Übersicht", "type": "table", "data": data},
+            {
+                "title": "Dokumente",
+                "type": "documents",
+                "data": [{"title": "Dokumente", "detail": "01.06.2020", "id": "doc2", "postboxType": "CA_SECURITIES_INVOICE"}],
+            },
+        ],
+    }
+
+
+class SharesAdded(unittest.TestCase):
+    def split(self, *extra, added="2.700000"):
+        events = [trade_event("b", "ORDER_EXECUTED", -30.0), split_event("x"), *extra]
+        return m.trade_rows(events, {"b": old_detail("0,3", "100,00", "0"), "x": split_detail(added)}, SALT)
+
+    def test_a_split_is_a_buy_of_the_units_added_at_no_cost(self):
+        t = next(t for t in self.split()[ISIN] if t["external_id"] == m.trade_id(SALT, "x"))
+        self.assertEqual((t["kind"], t["quantity"], t["price"], t["fee"], t["date"]), ("buy", "2.7", "0", "0.00", "2020-06-01"))
+
+    def test_after_a_ten_for_one_split_the_trades_add_up_and_the_cost_stays(self):
+        trades = self.split()
+        holding = {"isin": ISIN, "quantity": "3"}
+        m.check_trades_add_up([holding], trades)
+        cost = sum(Decimal(t["quantity"]) * Decimal(t["price"]) for t in trades[ISIN])
+        self.assertEqual(cost, Decimal("30"))
+
+    def test_older_layouts_in_small_letters_and_bonus_shares(self):
+        for event_type, subtitle in (
+            ("ssp_corporate_action_invoice_shares", "Aktiensplit"),
+            ("ssp_corporate_action_invoice_shares", "Bonusaktien"),
+            ("SSP_CORPORATE_ACTION_ACTIVITY", "Bonusaktien"),
+        ):
+            with self.subTest(event_type=event_type, subtitle=subtitle):
+                trades = m.trade_rows([split_event("x", event_type, subtitle)], {"x": split_detail("49.000000", subtitle)}, SALT)
+                self.assertEqual([(t["kind"], t["quantity"], t["price"]) for t in trades[ISIN]], [("buy", "49", "0")])
+
+    def test_a_split_without_an_event_type_is_read_by_its_subtitle(self):
+        # pytr's tests/events/aktiensplit_no_eventType.json: no eventType, the header's icon a plain string.
+        event = split_event("x")
+        del event["eventType"], event["hidden"], event["deleted"]
+        detail = split_detail("2.700000")
+        detail["sections"][0]["data"]["icon"] = f"logos/{ISIN}/v2"
+        trades = m.trade_rows([trade_event("b", "ORDER_EXECUTED", -30.0), event], {"b": old_detail("0,3", "100,00", "0"), "x": detail}, SALT)
+        m.check_trades_add_up([{"isin": ISIN, "quantity": "3"}], trades, [event])
+        self.assertIn(("buy", "2.7", "0"), [(t["kind"], t["quantity"], t["price"]) for t in trades[ISIN]])
+
+    def test_a_typeless_event_with_another_subtitle_is_not_a_split(self):
+        event = split_event("x", subtitle="Reverse Split")
+        del event["eventType"]
+        self.assertFalse(m.adds_shares(event))
+
+    def test_cancelled_bonus_shares_are_not_a_trade(self):
+        trades = m.trade_rows(
+            [split_event("x", "SSP_CORPORATE_ACTION_ACTIVITY", "Bonusaktien")], {"x": split_detail("2.0", "Bonusaktien", status="canceled")}, SALT
+        )
+        self.assertEqual(trades, {})
+
+    def test_a_remembered_split_needs_no_detail(self):
+        known = m.remembered(self.split())
+        self.assertEqual(len(m.valid_known(known)), 2)
+        again = m.trade_rows([trade_event("b", "ORDER_EXECUTED", -30.0), split_event("x")], {}, SALT, known=known)
+        self.assertEqual(sorted(t["price"] for t in again[ISIN]), ["0", "100"])
+
+    def test_other_corporate_actions_are_not_mapped(self):
+        for subtitle in ("Reverse Split", "Spin-off", "Wertlos", "Tausch"):
+            with self.subTest(subtitle=subtitle):
+                self.assertFalse(m.moves_units(split_event("x", subtitle=subtitle)))
+
+    def test_a_split_that_also_removes_units_fails_naming_its_rows(self):
+        detail = split_detail("0.5", removed="1.0")
+        with self.assertRaises(c.BankSyncError) as caught:
+            m.trade_rows([split_event("x")], {"x": detail}, SALT)
+        self.assertIn("Aktien entfernt", str(caught.exception))
+        self.assertNotIn("0.5", str(caught.exception))
+
+    def test_trades_that_do_not_add_up_name_the_other_events_of_the_position(self):
+        trades = m.trade_rows([trade_event("b", "ORDER_EXECUTED", -30.0)], {"b": old_detail("0,3", "100,00", "0")}, SALT)
+        others = [
+            split_event("w", subtitle="Wertlos"),
+            split_event("w2", subtitle="Wertlos"),
+            {**trade_event("d", "SSP_CORPORATE_ACTION_CASH", 1.5), "icon": f"logos/{ISIN}/v2", "subtitle": "Bardividende"},
+            split_event("o", subtitle="Reverse Split", isin="XX0000000002"),
+        ]
+        with self.assertRaises(c.BankSyncError) as caught:
+            m.check_trades_add_up([{"isin": ISIN, "quantity": "3"}], trades, others)
+        message = str(caught.exception)
+        self.assertIn("SSP_CORPORATE_ACTION_CASH (Bardividende), SSP_CORPORATE_ACTION_NO_CASH (Wertlos));", message)
+        self.assertNotIn("Reverse Split", message)
+        self.assertNotIn("1.5", message)

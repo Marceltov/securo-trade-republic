@@ -16,12 +16,14 @@ from decimal import Decimal
 
 from trade_republic.client import AuthError, BankSyncError, NeedsAuth, TrSession, normalize_phone
 from trade_republic.mapping import (
-    ACTIVITY_TRADE_EVENTS,
-    TRADE_EVENTS,
+    _day as _event_day_of,
+)
+from trade_republic.mapping import (
     account_row,
     check_trades_add_up,
     closed_holding_rows,
     holding_rows,
+    moves_units,
     paged_events,
     price_transfers,
     remembered,
@@ -29,9 +31,6 @@ from trade_republic.mapping import (
     trade_rows,
     transaction_rows,
     valid_known,
-)
-from trade_republic.mapping import (
-    _day as _event_day_of,
 )
 
 __all__ = ["AuthError", "BankSyncError", "NeedsAuth", "Plugin", "plugin"]
@@ -148,20 +147,13 @@ class Plugin:
             async def activity_page(after):
                 return await session.read("timelineActivityLog", {"after": after} if after else None)
 
-            # Transfers in and free shares are only in the activity log.
-            activity = [e for e in await paged_events(activity_page, None) if isinstance(e, dict) and e.get("eventType") in ACTIVITY_TRADE_EVENTS]
-            events_with_units = events + activity
+            # Transfers in, free shares, splits and bonus shares are only in the activity log.
+            activity = await paged_events(activity_page, None)
+            events_with_units = events + [e for e in activity if moves_units(e)]
             known = _known_trades(params)
             details, complete = {}, True
             for e in events_with_units:
-                if (
-                    e.get("eventType") in TRADE_EVENTS | ACTIVITY_TRADE_EVENTS
-                    and e.get("status") in ("EXECUTED", None)
-                    and not e.get("deleted")
-                    and not e.get("hidden")
-                    and e["id"] not in details
-                    and trade_id(salt, e["id"]) not in known
-                ):
+                if moves_units(e) and e["id"] not in details and trade_id(salt, e["id"]) not in known:
                     details[e["id"]] = await session.read("timelineDetailV2", {"id": e["id"]})
                     if self._clock() - started > DETAIL_BUDGET_SECONDS:
                         complete = False
@@ -173,7 +165,7 @@ class Plugin:
                     holding["trades"] = trades.get(holding["isin"], [])
                 # Positions sold out come in closed, with their trades.
                 holdings += closed_holding_rows(trades, events_with_units, salt, {h["isin"] for h in holdings})
-                check_trades_add_up(holdings, trades)
+                check_trades_add_up(holdings, trades, events + activity)
             else:
                 # Holdings go without trades this time (Securo keeps their
                 # ledger); the details read so far are remembered.

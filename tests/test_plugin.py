@@ -319,3 +319,22 @@ class Trades(unittest.TestCase):
             READS["timelineActivityLog"] = saved
         self.assertEqual(sorted(t["quantity"] for t in holding["trades"]), ["1", "1"])
         self.assertTrue(all(t["price"] is not None for t in holding["trades"]))
+
+    def test_a_split_in_the_activity_log_makes_a_position_add_up(self):
+        from tests.test_mapping import activity_event, split_detail, split_event
+
+        saved = READS.get("timelineActivityLog")
+        READS["timelineActivityLog"] = {
+            "items": [split_event("sp", isin=POS), activity_event("noise", "SSP_CORPORATE_ACTION_INFORMATIVE", isin=POS)],
+            "cursors": {},
+        }
+        try:
+            with with_timeline(
+                [trade_event("t0", "ORDER_EXECUTED", -10.0)], {"t0": old_detail("0,2", "50,00", "0", isin=POS), "sp": split_detail("1.800000", isin=POS)}
+            ):
+                holding = sync()["data"]["holdings"][0]
+        finally:
+            READS["timelineActivityLog"] = saved
+        self.assertEqual(sorted((t["quantity"], t["price"]) for t in holding["trades"]), [("0.2", "50"), ("1.8", "0")])
+        detail_reads = [p["id"] for kind, p in FakeSession.instances[-1].reads if kind == "timelineDetailV2"]
+        self.assertNotIn("noise", detail_reads)

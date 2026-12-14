@@ -602,7 +602,7 @@ class SharesAdded(unittest.TestCase):
         self.assertEqual(sorted(t["price"] for t in again[ISIN]), ["0", "100"])
 
     def test_other_corporate_actions_are_not_mapped(self):
-        for subtitle in ("Reverse Split", "Spin-off", "Wertlos", "Tausch"):
+        for subtitle in ("Reverse Split", "Spin-off", "Wertlos"):
             with self.subTest(subtitle=subtitle):
                 self.assertFalse(m.moves_units(split_event("x", subtitle=subtitle)))
 
@@ -624,6 +624,152 @@ class SharesAdded(unittest.TestCase):
         with self.assertRaises(c.BankSyncError) as caught:
             m.check_trades_add_up([{"isin": ISIN, "quantity": "3"}], trades, others)
         message = str(caught.exception)
-        self.assertIn("SSP_CORPORATE_ACTION_CASH (Bardividende), SSP_CORPORATE_ACTION_NO_CASH (Wertlos));", message)
+        self.assertIn("SSP_CORPORATE_ACTION_CASH (Bardividende), SSP_CORPORATE_ACTION_NO_CASH (Wertlos); sold-out positions left with units: none)", message)
         self.assertNotIn("Reverse Split", message)
         self.assertNotIn("1.5", message)
+
+    def test_trades_that_do_not_add_up_also_name_the_events_of_sold_out_positions_left_with_units(self):
+        # An old ISIN whose units moved to the held one in a way not mapped yet (issue #18).
+        trades = m.trade_rows([trade_event("b", "ORDER_EXECUTED", -30.0)], {"b": old_detail("0,3", "100,00", "0")}, SALT)
+        others = [split_event("r", subtitle="Namensänderung"), split_event("n", subtitle="Bardividende", isin="XX0000000002")]
+        with self.assertRaises(c.BankSyncError) as caught:
+            m.check_trades_add_up([{"isin": "XX0000000002", "quantity": "0.3"}], trades, others)
+        message = str(caught.exception)
+        self.assertIn("XX0000000002", message)
+        self.assertIn(f"sold-out positions left with units: {ISIN} (SSP_CORPORATE_ACTION_NO_CASH (Namensänderung))", message)
+
+
+NEW_ISIN = "XX0000000002"
+
+
+def swap_detail(units, isin=ISIN, added=None):
+    """A Tausch, as pytr's tests/events/tausch_old_isin.json shows it: the units removed and added, no ISIN but the icon."""
+    detail = split_detail(added or units, kind="Tausch", isin=isin, removed=units)
+    detail["sections"][0]["title"] = "Deine Aktien waren von einer Kapitalmaßnahme betroffen"
+    return detail
+
+
+def securo_replay(rows):
+    """Securo's ledger replay (asset_transaction_service._recompute): fees count into the cost, a sale realizes its
+    price less the average cost, in date order and, on one day, in the order the trades were reported."""
+    units = cost = realized = Decimal(0)
+    for t in sorted(rows, key=lambda t: t["date"]):
+        quantity, price, fee = Decimal(t["quantity"]), Decimal(t["price"]), Decimal(t["fee"])
+        if t["kind"] == "buy":
+            cost += quantity * price + fee
+            units += quantity
+        else:
+            average = cost / units
+            realized += (price - average) * quantity - fee
+            cost -= average * quantity
+            units -= quantity
+    return {"units": units, "cost": cost, "realized": realized}
+
+
+class Swaps(unittest.TestCase):
+    """A security swapped for another unit for unit (ADR 0003): a sale of the old one and a buy of the new one, both
+    at the old position's average price."""
+
+    def swap(self, *, both_listed=True, held="1.5", added=None, old_listed=True):
+        events = [
+            trade_event("b1", "ORDER_EXECUTED", -100.0),
+            trade_event("b2", "ORDER_EXECUTED", -200.0, ts="2020-02-02T09:00:00.000+0000"),
+        ]
+        details = {"b1": old_detail("1", "100,00", "0"), "b2": old_detail("0,5", "400,00", "1,00")}
+        if old_listed:
+            events.append(split_event("t-old", subtitle="Tausch"))
+            details["t-old"] = swap_detail("1.5", added=added)
+        if both_listed:
+            events.append(split_event("t-new", subtitle="Tausch", isin=NEW_ISIN))
+            details["t-new"] = swap_detail("1.5", isin=NEW_ISIN, added=added)
+        swaps = []
+        trades = m.trade_rows(events, details, SALT, swaps=swaps)
+        m.apply_swaps(trades, swaps, {NEW_ISIN: Decimal(held)}, SALT)
+        return trades
+
+    def test_a_swap_is_read_in_detail(self):
+        self.assertTrue(m.moves_units(split_event("t", subtitle="Tausch")))
+
+    def test_the_old_position_is_sold_and_the_new_one_bought_at_its_average_price(self):
+        trades = self.swap()
+        sell = trades[ISIN][-1]
+        buy = trades[NEW_ISIN][0]
+        # Fees count into the cost, as in Securo: (1 x 100 + 0.5 x 400 + 1 fee) / 1.5
+        self.assertEqual((sell["kind"], sell["quantity"], sell["price"], sell["fee"], sell["date"]), ("sell", "1.5", "200.666667", "0.00", "2020-06-01"))
+        self.assertEqual((buy["kind"], buy["quantity"], buy["price"], buy["fee"], buy["date"]), ("buy", "1.5", "200.666667", "0.00", "2020-06-01"))
+
+    def test_securos_ledger_realizes_no_gain_and_the_new_position_costs_what_the_old_one_did(self):
+        trades = self.swap()
+        old, new = securo_replay(trades[ISIN]), securo_replay(trades[NEW_ISIN])
+        self.assertEqual(old["units"], 0)
+        self.assertLess(abs(old["realized"]), Decimal("0.01"))
+        # 100 + 200 + 1 fee
+        self.assertLess(abs(new["cost"] - Decimal("301")), Decimal("0.01"))
+        self.assertEqual(len(trades[NEW_ISIN]), 1)
+
+    def test_both_positions_add_up(self):
+        trades = self.swap()
+        m.check_trades_add_up([{"isin": NEW_ISIN, "quantity": "1.5"}], trades, [])
+        closed = m.closed_holding_rows(trades, [], SALT, held={NEW_ISIN})
+        self.assertEqual([r["isin"] for r in closed], [ISIN])
+
+    def test_a_swap_listed_only_under_the_old_isin_finds_the_new_position_by_its_units(self):
+        trades = self.swap(both_listed=False)
+        self.assertEqual([t["kind"] for t in trades[NEW_ISIN]], ["buy"])
+        m.check_trades_add_up([{"isin": NEW_ISIN, "quantity": "1.5"}], trades, [])
+
+    def test_a_swap_listed_only_under_the_new_isin_finds_the_old_position_by_its_units(self):
+        trades = self.swap(old_listed=False)
+        self.assertEqual([t["kind"] for t in trades[ISIN]], ["buy", "buy", "sell"])
+        self.assertEqual([t["kind"] for t in trades[NEW_ISIN]], ["buy"])
+        m.check_trades_add_up([{"isin": NEW_ISIN, "quantity": "1.5"}], trades, [])
+
+    def test_a_swap_without_a_position_to_pair_with_stays_unmapped(self):
+        # As before 0.3.4: no trades added, and a held position that doesn't add up fails on its own check.
+        trades = self.swap(both_listed=False, held="2")
+        self.assertNotIn(NEW_ISIN, trades)
+        self.assertEqual([t["kind"] for t in trades[ISIN]], ["buy", "buy"])
+
+    def test_a_new_position_sold_out_since_is_paired_too(self):
+        # Swapped, then the new position sold: it syncs today, and must still sync.
+        events = [
+            trade_event("b1", "ORDER_EXECUTED", -150.0),
+            split_event("t-old", subtitle="Tausch"),
+            {**trade_event("s1", "ORDER_EXECUTED", 180.0, ts="2020-09-01T09:00:00.000+0000")},
+        ]
+        details = {"b1": old_detail("1,5", "100,00", "0"), "t-old": swap_detail("1.5"), "s1": old_detail("1,5", "120,00", "0", isin=NEW_ISIN)}
+        swaps = []
+        trades = m.trade_rows(events, details, SALT, swaps=swaps)
+        m.apply_swaps(trades, swaps, {}, SALT)
+        self.assertEqual([t["kind"] for t in trades[NEW_ISIN]], ["sell", "buy"])
+        closed = m.closed_holding_rows(trades, events, SALT, held=set())
+        self.assertEqual(sorted(r["isin"] for r in closed), [ISIN, NEW_ISIN])
+        self.assertLess(abs(securo_replay(trades[NEW_ISIN])["realized"] - Decimal("30")), Decimal("0.01"))
+
+    def test_both_events_on_one_day_at_different_times_are_one_swap(self):
+        events = [trade_event("b1", "ORDER_EXECUTED", -150.0), split_event("t-old", subtitle="Tausch")]
+        events.append(split_event("t-new", subtitle="Tausch", isin=NEW_ISIN, ts="2020-06-01T06:00:07.000+0000"))
+        details = {"b1": old_detail("1,5", "100,00", "0"), "t-old": swap_detail("1.5"), "t-new": swap_detail("1.5", isin=NEW_ISIN)}
+        swaps = []
+        trades = m.trade_rows(events, details, SALT, swaps=swaps)
+        m.apply_swaps(trades, swaps, {NEW_ISIN: Decimal("1.5")}, SALT)
+        self.assertEqual([t["kind"] for t in trades[NEW_ISIN]], ["buy"])
+        self.assertEqual([t["kind"] for t in trades[ISIN]], ["buy", "sell"])
+
+    def test_a_swap_in_a_layout_not_known_stays_unmapped(self):
+        # 0.3.3 ignored every Tausch; one without the two unit rows must not fail a sync that works today.
+        detail = split_detail("1.5", kind="Tausch")
+        swaps = []
+        trades = m.trade_rows([split_event("t", subtitle="Tausch")], {"t": detail}, SALT, swaps=swaps)
+        self.assertEqual((trades, swaps), ({}, []))
+
+    def test_a_swap_that_is_not_unit_for_unit_stays_unmapped(self):
+        trades = self.swap(added="0.15")
+        self.assertNotIn(NEW_ISIN, trades)
+        self.assertEqual(len(trades[ISIN]), 2)
+
+    def test_the_trades_ids_are_stable_and_not_the_events_own(self):
+        first, again = self.swap(), self.swap()
+        self.assertEqual(first[NEW_ISIN][0]["external_id"], again[NEW_ISIN][0]["external_id"])
+        ids = {t["external_id"] for rows in first.values() for t in rows}
+        self.assertNotIn(m.trade_id(SALT, "t-old"), ids)

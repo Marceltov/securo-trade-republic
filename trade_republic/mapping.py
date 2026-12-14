@@ -171,6 +171,12 @@ ACTIVITY_TRADE_EVENTS = frozenset({TRANSFER_IN, "STOCK_PERK_REFUNDED"})
 SHARES_ADDED_EVENTS = frozenset({"SSP_CORPORATE_ACTION_NO_CASH", "SSP_CORPORATE_ACTION_INVOICE_SHARES", "SSP_CORPORATE_ACTION_ACTIVITY"})
 SHARES_ADDED_SUBTITLES = frozenset({"Aktiensplit", "Bonusaktien"})
 SHARES_ADDED = "Aktien hinzugefügt"
+SHARES_REMOVED = "Aktien entfernt"
+# A security swapped for another one unit for unit (pytr's
+# tests/events/tausch_*.json): a new ISIN after a rename or a change of the
+# share class. Trade Republic lists it once under each ISIN, with the units
+# removed and added and no ISIN in the detail.
+SWAP_SUBTITLE = "Tausch"
 ISIN_IN_ICON = re.compile(r"logos/([A-Z]{2}[A-Z0-9]{9}[0-9])/")
 # Bought for you (Saveback, round-ups): a buy whatever the sign of its amount.
 BUY_ONLY_EVENTS = (
@@ -267,11 +273,16 @@ def adds_shares(event) -> bool:
     return isinstance(event, dict) and event_type(event) in SHARES_ADDED_EVENTS | {""} and event.get("subtitle") in SHARES_ADDED_SUBTITLES
 
 
+def is_swap(event) -> bool:
+    """A security swapped for another (Tausch): see SWAP_SUBTITLE and apply_swaps."""
+    return isinstance(event, dict) and event_type(event) in SHARES_ADDED_EVENTS | {""} and event.get("subtitle") == SWAP_SUBTITLE
+
+
 def moves_units(event) -> bool:
     """Whether an event is one this plugin maps to a trade, and so reads in detail."""
     return (
         isinstance(event, dict)
-        and (event_type(event) in TRADE_EVENTS | ACTIVITY_TRADE_EVENTS or adds_shares(event))
+        and (event_type(event) in TRADE_EVENTS | ACTIVITY_TRADE_EVENTS or adds_shares(event) or is_swap(event))
         and event.get("status") in ("EXECUTED", None)
         and not event.get("deleted")
         and not event.get("hidden")
@@ -296,11 +307,14 @@ def remembered(trades: dict[str, list[dict]]) -> dict[str, dict]:
     return {t["external_id"]: {**t, "isin": isin} for isin, rows in trades.items() for t in rows}
 
 
-def trade_rows(events: list[dict], details: dict[str, dict], salt: str, known: dict[str, dict] | None = None) -> dict[str, list[dict]]:
+def trade_rows(
+    events: list[dict], details: dict[str, dict], salt: str, known: dict[str, dict] | None = None, swaps: list[dict] | None = None
+) -> dict[str, list[dict]]:
     """The buys and sells in `events`, by ISIN; `details[id]` is each trade event's timelineDetailV2.
 
     A trade in `known` (see `remembered`) needs no detail: an executed trade
-    does not change, and a correction arrives as an event of its own.
+    does not change, and a correction arrives as an event of its own. A swap
+    (Tausch) is no trade of its own: it goes into `swaps`, for apply_swaps.
     """
     trades: dict[str, list[dict]] = {}
     known = known or {}
@@ -323,6 +337,11 @@ def trade_rows(events: list[dict], details: dict[str, dict], salt: str, known: d
         if not isin:
             raise BankSyncError("Trade Republic sent a trade without its security; nothing was imported")
         rows = _rows(detail)
+        if is_swap(e):
+            swap = None if _canceled(detail) else _swap(e, isin, rows)
+            if swap is not None and swaps is not None:
+                swaps.append(swap)
+            continue
         if adds_shares(e):
             if _canceled(detail):
                 continue
@@ -385,6 +404,110 @@ def _add_shares(trades: dict[str, list[dict]], isin: str, event: dict, rows: dic
             "fee": "0.00",
         }
     )
+
+
+def _swap(event: dict, isin: str, rows: dict[str, str]) -> dict | None:
+    """A swap's units, or None in a layout without them: left unmapped, as every swap was before 0.3.4, and a
+    position it leaves short fails check_trades_add_up."""
+    removed, added = rows.get(SHARES_REMOVED), rows.get(SHARES_ADDED)
+    if removed is None or added is None:
+        return None
+    return {
+        "id": event["id"],
+        "isin": isin,
+        "timestamp": str(event.get("timestamp") or ""),
+        "date": _day(event.get("timestamp")),
+        "removed": _detail_number(removed, "number of units"),
+        "added": _detail_number(added, "number of units"),
+    }
+
+
+def _units(rows: list[dict], until: dict | None = None) -> Decimal:
+    """Buys minus sells, those on or before `until`'s date only if given."""
+    return sum(
+        (Decimal(t["quantity"]) * (1 if t["kind"] == "buy" else -1) for t in rows if until is None or dt.date.fromisoformat(t["date"]) <= until["date"]),
+        Decimal(0),
+    )
+
+
+def _close(a: Decimal, b: Decimal) -> bool:
+    return abs(a - b) <= max(Decimal("0.0001"), max(abs(a), abs(b)) * Decimal("0.000001"))
+
+
+def _average_price(rows: list[dict]) -> Decimal:
+    """What a position's units cost each, fees included, as Securo replays a ledger (its
+    asset_transaction_service._recompute): a buy adds its units times its price plus its fee, a sale takes its units
+    at the average cost, in date order and, on one day, in the order reported."""
+    units = cost = Decimal(0)
+    for t in sorted(rows, key=lambda t: t["date"]):
+        quantity = Decimal(t["quantity"])
+        if t["kind"] == "buy":
+            cost += quantity * Decimal(t["price"] or 0) + Decimal(t["fee"])
+            units += quantity
+        elif units > 0:
+            sold = min(quantity, units)
+            cost -= cost / units * sold
+            units -= sold
+    return cost / units if units > 0 else Decimal(0)
+
+
+def apply_swaps(trades: dict[str, list[dict]], swaps: list[dict], held: dict[str, Decimal], salt: str) -> None:
+    """Each swap (Tausch) of one security for another, unit for unit, as a sale of the old one and a buy of the new
+    one, both at the old position's average price (ADR 0003): no gain is realized, the cost basis moves over, and
+    both positions keep their history. `held[isin]` is the units of each position in the depot.
+
+    Trade Republic lists a swap under each ISIN (pytr #394), or under one of them only. The old security is the one
+    listed whose trades up to the swap come to the units removed, or else the one position no longer held whose
+    trades come to exactly those units; the new one is the other listed, or else the one held position whose trades
+    fall short by exactly the units added, or else the one sold-out position whose trades sell exactly those units.
+    A swap that is not unit for unit (a reverse split, a merger), or that can't be paired, stays unmapped, as before
+    swaps were read: a held position it leaves short then fails check_trades_add_up.
+    """
+    groups: dict[tuple, list[dict]] = {}
+    for swap in swaps:
+        # By day: the two events of one swap need not carry the same second.
+        groups.setdefault((swap["date"], swap["removed"], swap["added"]), []).append(swap)
+    for (_, removed, added), listed in sorted(groups.items(), key=lambda item: item[0][0]):
+        if not _close(removed, added):
+            continue
+        isins = {s["isin"] for s in listed}
+        swap = min(listed, key=lambda s: str(s["id"]))
+        old = [i for i in sorted(isins) if _close(_units(trades.get(i, []), swap), removed)] or [
+            i for i in sorted(trades) if i not in isins and i not in held and _close(_units(trades[i], swap), removed) and _close(_units(trades[i]), removed)
+        ]
+        new = [i for i in sorted(isins) if i not in old] or [
+            i for i, units in sorted(held.items()) if i not in old and _close(units - _units(trades.get(i, [])), added)
+        ]
+        if not new:
+            # Sold out since: its trades sell the units the swap brought.
+            new = [i for i in sorted(trades) if i not in old and i not in held and i not in isins and _close(-_units(trades[i]), added)]
+        if len(old) != 1 or len(new) != 1:
+            # Unmapped, as before swaps were read: a held position this leaves
+            # short fails its own check, naming the sold-out positions' events.
+            continue
+        sold = _units(trades[old[0]], swap)
+        price = format(_average_price(trades[old[0]]).quantize(MICRO, rounding=ROUND_HALF_UP).normalize(), "f")
+        day = swap["date"].isoformat()
+        trades[old[0]].append(
+            {
+                "external_id": trade_id(salt, f"{swap['id']}:out"),
+                "kind": "sell",
+                "date": day,
+                "quantity": format(sold.normalize(), "f"),
+                "price": price,
+                "fee": "0.00",
+            }
+        )
+        trades.setdefault(new[0], []).append(
+            {
+                "external_id": trade_id(salt, f"{swap['id']}:in"),
+                "kind": "buy",
+                "date": day,
+                "quantity": format(added.quantize(MICRO, rounding=ROUND_HALF_UP).normalize(), "f"),
+                "price": price,
+                "fee": "0.00",
+            }
+        )
 
 
 def _round_units(rows: list[dict]) -> None:
@@ -505,16 +628,20 @@ def check_trades_add_up(holdings: list[dict], trades: dict[str, list[dict]], eve
     names the position instead, and the other events about it in `events`
     (timeline and activity log), so an event this plugin does not map yet is seen.
     """
+    held = {h["isin"] for h in holdings}
     for holding in holdings:
         rows = trades.get(holding["isin"], [])
         target = Decimal(holding["quantity"])
         position = sum((Decimal(t["quantity"]) * (1 if t["kind"] == "buy" else -1) for t in rows), Decimal(0))
         largest = max([abs(target), *(Decimal(t["quantity"]) for t in rows)])
         if abs(position - target) > max(Decimal("0.0001"), largest * Decimal("0.000001")):
+            # A security whose units moved to this one (a new ISIN) is left with units it no longer holds.
+            left = [i for i in sorted(trades) if i not in held and abs(_units(trades[i])) > Decimal("0.0001")]
+            sold_out = "; ".join(f"{i} ({_other_events(i, events)})" for i in left[:5]) or "none"
             raise BankSyncError(
                 f"the trades of {holding['isin']} do not add up to its units in Trade Republic "
-                f"(an event type this plugin does not map yet? its other events: {_other_events(holding['isin'], events)}); "
-                "nothing was imported"
+                f"(an event type this plugin does not map yet? its other events: {_other_events(holding['isin'], events)}; "
+                f"sold-out positions left with units: {sold_out}); nothing was imported"
             )
 
 

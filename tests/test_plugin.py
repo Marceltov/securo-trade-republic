@@ -338,3 +338,22 @@ class Trades(unittest.TestCase):
         self.assertEqual(sorted((t["quantity"], t["price"]) for t in holding["trades"]), [("0.2", "50"), ("1.8", "0")])
         detail_reads = [p["id"] for kind, p in FakeSession.instances[-1].reads if kind == "timelineDetailV2"]
         self.assertNotIn("noise", detail_reads)
+
+    def test_a_new_isin_takes_over_the_old_ones_cost_and_the_old_comes_in_closed(self):
+        # Issue #18: bought under one ISIN, held under another after a Tausch listed under the old ISIN only.
+        from tests.test_mapping import split_event, swap_detail
+
+        old = "XX0000000009"
+        saved = READS.get("timelineActivityLog")
+        READS["timelineActivityLog"] = {"items": [split_event("sw", subtitle="Tausch", isin=old)], "cursors": {}}
+        try:
+            with with_timeline(
+                [trade_event("t0", "ORDER_EXECUTED", -100.0)], {"t0": old_detail("2", "50,00", "0", isin=old), "sw": swap_detail("2.000000", isin=old)}
+            ):
+                holdings = sync()["data"]["holdings"]
+        finally:
+            READS["timelineActivityLog"] = saved
+        by_isin = {h["isin"]: h for h in holdings}
+        self.assertEqual([(t["kind"], t["quantity"], t["price"]) for t in by_isin[POS]["trades"]], [("buy", "2", "50")])
+        self.assertTrue(by_isin[old]["is_withdrawn"])
+        self.assertEqual(sorted(t["kind"] for t in by_isin[old]["trades"]), ["buy", "sell"])

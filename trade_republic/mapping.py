@@ -453,9 +453,10 @@ def apply_swaps(trades: dict[str, list[dict]], swaps: list[dict], held: dict[str
     one, both at the old position's average price (ADR 0003): no gain is realized, the cost basis moves over, and
     both positions keep their history. `held[isin]` is the units of each position in the depot.
 
-    Trade Republic lists a swap under each ISIN, or under one of them only. The old security is the one listed
-    whose trades up to the swap come to the units removed; the new one is the other listed, or else the one held
-    position whose trades fall short by exactly the units added. A swap that is not unit for unit (a reverse split,
+    Trade Republic lists a swap under each ISIN (pytr #394), or under one of them only. The old security is the one
+    listed whose trades up to the swap come to the units removed, or else the one position no longer held whose
+    trades come to exactly those units; the new one is the other listed, or else the one held position whose trades
+    fall short by exactly the units added. A swap that is not unit for unit (a reverse split,
     a merger) stays unmapped, and one that can't be paired fails the sync.
     """
     groups: dict[tuple, list[dict]] = {}
@@ -466,7 +467,9 @@ def apply_swaps(trades: dict[str, list[dict]], swaps: list[dict], held: dict[str
             continue
         isins = {s["isin"] for s in listed}
         swap = min(listed, key=lambda s: str(s["id"]))
-        old = [i for i in sorted(isins) if _close(_units(trades.get(i, []), swap), removed)]
+        old = [i for i in sorted(isins) if _close(_units(trades.get(i, []), swap), removed)] or [
+            i for i in sorted(trades) if i not in isins and i not in held and _close(_units(trades[i], swap), removed) and _close(_units(trades[i]), removed)
+        ]
         new = [i for i in sorted(isins) if i not in old] or [
             i for i, units in sorted(held.items()) if i not in old and _close(units - _units(trades.get(i, [])), added)
         ]
@@ -617,16 +620,20 @@ def check_trades_add_up(holdings: list[dict], trades: dict[str, list[dict]], eve
     names the position instead, and the other events about it in `events`
     (timeline and activity log), so an event this plugin does not map yet is seen.
     """
+    held = {h["isin"] for h in holdings}
     for holding in holdings:
         rows = trades.get(holding["isin"], [])
         target = Decimal(holding["quantity"])
         position = sum((Decimal(t["quantity"]) * (1 if t["kind"] == "buy" else -1) for t in rows), Decimal(0))
         largest = max([abs(target), *(Decimal(t["quantity"]) for t in rows)])
         if abs(position - target) > max(Decimal("0.0001"), largest * Decimal("0.000001")):
+            # A security whose units moved to this one (a new ISIN) is left with units it no longer holds.
+            left = [i for i in sorted(trades) if i not in held and abs(_units(trades[i])) > Decimal("0.0001")]
+            sold_out = "; ".join(f"{i} ({_other_events(i, events)})" for i in left[:5]) or "none"
             raise BankSyncError(
                 f"the trades of {holding['isin']} do not add up to its units in Trade Republic "
-                f"(an event type this plugin does not map yet? its other events: {_other_events(holding['isin'], events)}); "
-                "nothing was imported"
+                f"(an event type this plugin does not map yet? its other events: {_other_events(holding['isin'], events)}; "
+                f"sold-out positions left with units: {sold_out}); nothing was imported"
             )
 
 

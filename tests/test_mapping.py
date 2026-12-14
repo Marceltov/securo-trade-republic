@@ -624,9 +624,19 @@ class SharesAdded(unittest.TestCase):
         with self.assertRaises(c.BankSyncError) as caught:
             m.check_trades_add_up([{"isin": ISIN, "quantity": "3"}], trades, others)
         message = str(caught.exception)
-        self.assertIn("SSP_CORPORATE_ACTION_CASH (Bardividende), SSP_CORPORATE_ACTION_NO_CASH (Wertlos));", message)
+        self.assertIn("SSP_CORPORATE_ACTION_CASH (Bardividende), SSP_CORPORATE_ACTION_NO_CASH (Wertlos); sold-out positions left with units: none)", message)
         self.assertNotIn("Reverse Split", message)
         self.assertNotIn("1.5", message)
+
+    def test_trades_that_do_not_add_up_also_name_the_events_of_sold_out_positions_left_with_units(self):
+        # An old ISIN whose units moved to the held one in a way not mapped yet (issue #18).
+        trades = m.trade_rows([trade_event("b", "ORDER_EXECUTED", -30.0)], {"b": old_detail("0,3", "100,00", "0")}, SALT)
+        others = [split_event("r", subtitle="Namensänderung"), split_event("n", subtitle="Bardividende", isin="XX0000000002")]
+        with self.assertRaises(c.BankSyncError) as caught:
+            m.check_trades_add_up([{"isin": "XX0000000002", "quantity": "0.3"}], trades, others)
+        message = str(caught.exception)
+        self.assertIn("XX0000000002", message)
+        self.assertIn(f"sold-out positions left with units: {ISIN} (SSP_CORPORATE_ACTION_NO_CASH (Namensänderung))", message)
 
 
 NEW_ISIN = "XX0000000002"
@@ -660,13 +670,15 @@ class Swaps(unittest.TestCase):
     """A security swapped for another unit for unit (ADR 0003): a sale of the old one and a buy of the new one, both
     at the old position's average price."""
 
-    def swap(self, *, both_listed=True, held="1.5", added=None):
+    def swap(self, *, both_listed=True, held="1.5", added=None, old_listed=True):
         events = [
             trade_event("b1", "ORDER_EXECUTED", -100.0),
             trade_event("b2", "ORDER_EXECUTED", -200.0, ts="2020-02-02T09:00:00.000+0000"),
-            split_event("t-old", subtitle="Tausch"),
         ]
-        details = {"b1": old_detail("1", "100,00", "0"), "b2": old_detail("0,5", "400,00", "1,00"), "t-old": swap_detail("1.5", added=added)}
+        details = {"b1": old_detail("1", "100,00", "0"), "b2": old_detail("0,5", "400,00", "1,00")}
+        if old_listed:
+            events.append(split_event("t-old", subtitle="Tausch"))
+            details["t-old"] = swap_detail("1.5", added=added)
         if both_listed:
             events.append(split_event("t-new", subtitle="Tausch", isin=NEW_ISIN))
             details["t-new"] = swap_detail("1.5", isin=NEW_ISIN, added=added)
@@ -703,6 +715,12 @@ class Swaps(unittest.TestCase):
 
     def test_a_swap_listed_only_under_the_old_isin_finds_the_new_position_by_its_units(self):
         trades = self.swap(both_listed=False)
+        self.assertEqual([t["kind"] for t in trades[NEW_ISIN]], ["buy"])
+        m.check_trades_add_up([{"isin": NEW_ISIN, "quantity": "1.5"}], trades, [])
+
+    def test_a_swap_listed_only_under_the_new_isin_finds_the_old_position_by_its_units(self):
+        trades = self.swap(old_listed=False)
+        self.assertEqual([t["kind"] for t in trades[ISIN]], ["buy", "buy", "sell"])
         self.assertEqual([t["kind"] for t in trades[NEW_ISIN]], ["buy"])
         m.check_trades_add_up([{"isin": NEW_ISIN, "quantity": "1.5"}], trades, [])
 

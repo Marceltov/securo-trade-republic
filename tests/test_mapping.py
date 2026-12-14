@@ -639,6 +639,23 @@ def swap_detail(units, isin=ISIN, added=None):
     return detail
 
 
+def securo_replay(rows):
+    """Securo's ledger replay (asset_transaction_service._recompute): fees count into the cost, a sale realizes its
+    price less the average cost, in date order and, on one day, in the order the trades were reported."""
+    units = cost = realized = Decimal(0)
+    for t in sorted(rows, key=lambda t: t["date"]):
+        quantity, price, fee = Decimal(t["quantity"]), Decimal(t["price"]), Decimal(t["fee"])
+        if t["kind"] == "buy":
+            cost += quantity * price + fee
+            units += quantity
+        else:
+            average = cost / units
+            realized += (price - average) * quantity - fee
+            cost -= average * quantity
+            units -= quantity
+    return {"units": units, "cost": cost, "realized": realized}
+
+
 class Swaps(unittest.TestCase):
     """A security swapped for another unit for unit (ADR 0003): a sale of the old one and a buy of the new one, both
     at the old position's average price."""
@@ -665,9 +682,17 @@ class Swaps(unittest.TestCase):
         trades = self.swap()
         sell = trades[ISIN][-1]
         buy = trades[NEW_ISIN][0]
-        # (1 x 100 + 0.5 x 400) / 1.5 = 200
-        self.assertEqual((sell["kind"], sell["quantity"], sell["price"], sell["fee"], sell["date"]), ("sell", "1.5", "200", "0.00", "2020-06-01"))
-        self.assertEqual((buy["kind"], buy["quantity"], buy["price"], buy["fee"], buy["date"]), ("buy", "1.5", "200", "0.00", "2020-06-01"))
+        # Fees count into the cost, as in Securo: (1 x 100 + 0.5 x 400 + 1 fee) / 1.5
+        self.assertEqual((sell["kind"], sell["quantity"], sell["price"], sell["fee"], sell["date"]), ("sell", "1.5", "200.666667", "0.00", "2020-06-01"))
+        self.assertEqual((buy["kind"], buy["quantity"], buy["price"], buy["fee"], buy["date"]), ("buy", "1.5", "200.666667", "0.00", "2020-06-01"))
+
+    def test_securos_ledger_realizes_no_gain_and_the_new_position_costs_what_the_old_one_did(self):
+        trades = self.swap()
+        old, new = securo_replay(trades[ISIN]), securo_replay(trades[NEW_ISIN])
+        self.assertEqual(old["units"], 0)
+        self.assertLess(abs(old["realized"]), Decimal("0.01"))
+        # 100 + 200 + 1 fee
+        self.assertLess(abs(new["cost"] - Decimal("301")), Decimal("0.01"))
         self.assertEqual(len(trades[NEW_ISIN]), 1)
 
     def test_both_positions_add_up(self):

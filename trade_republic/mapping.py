@@ -432,17 +432,20 @@ def _close(a: Decimal, b: Decimal) -> bool:
 
 
 def _average_price(rows: list[dict]) -> Decimal:
-    """The weighted average price of a position's units: a buy moves it, a sale doesn't (as Securo keeps cost)."""
-    units = average = Decimal(0)
-    for t in sorted(rows, key=lambda t: (t["date"], t["kind"] != "buy", t["external_id"])):
+    """What a position's units cost each, fees included, as Securo replays a ledger (its
+    asset_transaction_service._recompute): a buy adds its units times its price plus its fee, a sale takes its units
+    at the average cost, in date order and, on one day, in the order reported."""
+    units = cost = Decimal(0)
+    for t in sorted(rows, key=lambda t: t["date"]):
         quantity = Decimal(t["quantity"])
         if t["kind"] == "buy":
-            price = Decimal(t["price"] or 0)
-            average = (average * units + price * quantity) / (units + quantity) if units + quantity else Decimal(0)
+            cost += quantity * Decimal(t["price"] or 0) + Decimal(t["fee"])
             units += quantity
-        else:
-            units -= quantity
-    return average
+        elif units > 0:
+            sold = min(quantity, units)
+            cost -= cost / units * sold
+            units -= sold
+    return cost / units if units > 0 else Decimal(0)
 
 
 def apply_swaps(trades: dict[str, list[dict]], swaps: list[dict], held: dict[str, Decimal], salt: str) -> None:

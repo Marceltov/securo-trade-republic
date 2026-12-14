@@ -20,6 +20,7 @@ from trade_republic.mapping import (
 )
 from trade_republic.mapping import (
     account_row,
+    apply_swaps,
     check_trades_add_up,
     closed_holding_rows,
     holding_rows,
@@ -159,8 +160,10 @@ class Plugin:
                         complete = False
                         break
             if complete:
-                trades = trade_rows(events_with_units, details, salt, known)
+                swaps: list[dict] = []
+                trades = trade_rows(events_with_units, details, salt, known, swaps)
                 price_transfers(trades, {h["isin"]: _units_and_average(h) for h in holdings})
+                apply_swaps(trades, swaps, {h["isin"]: Decimal(h["quantity"]) for h in holdings}, salt)
                 for holding in holdings:
                     holding["trades"] = trades.get(holding["isin"], [])
                 # Positions sold out come in closed, with their trades.

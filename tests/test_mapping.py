@@ -602,7 +602,7 @@ class SharesAdded(unittest.TestCase):
         self.assertEqual(sorted(t["price"] for t in again[ISIN]), ["0", "100"])
 
     def test_other_corporate_actions_are_not_mapped(self):
-        for subtitle in ("Reverse Split", "Spin-off", "Wertlos", "Tausch"):
+        for subtitle in ("Reverse Split", "Spin-off", "Wertlos"):
             with self.subTest(subtitle=subtitle):
                 self.assertFalse(m.moves_units(split_event("x", subtitle=subtitle)))
 
@@ -627,3 +627,72 @@ class SharesAdded(unittest.TestCase):
         self.assertIn("SSP_CORPORATE_ACTION_CASH (Bardividende), SSP_CORPORATE_ACTION_NO_CASH (Wertlos));", message)
         self.assertNotIn("Reverse Split", message)
         self.assertNotIn("1.5", message)
+
+
+NEW_ISIN = "XX0000000002"
+
+
+def swap_detail(units, isin=ISIN, added=None):
+    """A Tausch, as pytr's tests/events/tausch_old_isin.json shows it: the units removed and added, no ISIN but the icon."""
+    detail = split_detail(added or units, kind="Tausch", isin=isin, removed=units)
+    detail["sections"][0]["title"] = "Deine Aktien waren von einer Kapitalmaßnahme betroffen"
+    return detail
+
+
+class Swaps(unittest.TestCase):
+    """A security swapped for another unit for unit (ADR 0003): a sale of the old one and a buy of the new one, both
+    at the old position's average price."""
+
+    def swap(self, *, both_listed=True, held="1.5", added=None):
+        events = [
+            trade_event("b1", "ORDER_EXECUTED", -100.0),
+            trade_event("b2", "ORDER_EXECUTED", -200.0, ts="2020-02-02T09:00:00.000+0000"),
+            split_event("t-old", subtitle="Tausch"),
+        ]
+        details = {"b1": old_detail("1", "100,00", "0"), "b2": old_detail("0,5", "400,00", "1,00"), "t-old": swap_detail("1.5", added=added)}
+        if both_listed:
+            events.append(split_event("t-new", subtitle="Tausch", isin=NEW_ISIN))
+            details["t-new"] = swap_detail("1.5", isin=NEW_ISIN, added=added)
+        swaps = []
+        trades = m.trade_rows(events, details, SALT, swaps=swaps)
+        m.apply_swaps(trades, swaps, {NEW_ISIN: Decimal(held)}, SALT)
+        return trades
+
+    def test_a_swap_is_read_in_detail(self):
+        self.assertTrue(m.moves_units(split_event("t", subtitle="Tausch")))
+
+    def test_the_old_position_is_sold_and_the_new_one_bought_at_its_average_price(self):
+        trades = self.swap()
+        sell = trades[ISIN][-1]
+        buy = trades[NEW_ISIN][0]
+        # (1 x 100 + 0.5 x 400) / 1.5 = 200
+        self.assertEqual((sell["kind"], sell["quantity"], sell["price"], sell["fee"], sell["date"]), ("sell", "1.5", "200", "0.00", "2020-06-01"))
+        self.assertEqual((buy["kind"], buy["quantity"], buy["price"], buy["fee"], buy["date"]), ("buy", "1.5", "200", "0.00", "2020-06-01"))
+        self.assertEqual(len(trades[NEW_ISIN]), 1)
+
+    def test_both_positions_add_up(self):
+        trades = self.swap()
+        m.check_trades_add_up([{"isin": NEW_ISIN, "quantity": "1.5"}], trades, [])
+        closed = m.closed_holding_rows(trades, [], SALT, held={NEW_ISIN})
+        self.assertEqual([r["isin"] for r in closed], [ISIN])
+
+    def test_a_swap_listed_only_under_the_old_isin_finds_the_new_position_by_its_units(self):
+        trades = self.swap(both_listed=False)
+        self.assertEqual([t["kind"] for t in trades[NEW_ISIN]], ["buy"])
+        m.check_trades_add_up([{"isin": NEW_ISIN, "quantity": "1.5"}], trades, [])
+
+    def test_without_a_position_to_pair_with_the_sync_fails(self):
+        with self.assertRaises(c.BankSyncError) as caught:
+            self.swap(both_listed=False, held="2")
+        self.assertIn("Tausch", str(caught.exception))
+
+    def test_a_swap_that_is_not_unit_for_unit_stays_unmapped(self):
+        trades = self.swap(added="0.15")
+        self.assertNotIn(NEW_ISIN, trades)
+        self.assertEqual(len(trades[ISIN]), 2)
+
+    def test_the_trades_ids_are_stable_and_not_the_events_own(self):
+        first, again = self.swap(), self.swap()
+        self.assertEqual(first[NEW_ISIN][0]["external_id"], again[NEW_ISIN][0]["external_id"])
+        ids = {t["external_id"] for rows in first.values() for t in rows}
+        self.assertNotIn(m.trade_id(SALT, "t-old"), ids)

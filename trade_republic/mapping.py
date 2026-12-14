@@ -338,8 +338,9 @@ def trade_rows(
             raise BankSyncError("Trade Republic sent a trade without its security; nothing was imported")
         rows = _rows(detail)
         if is_swap(e):
-            if not _canceled(detail) and swaps is not None:
-                swaps.append(_swap(e, isin, rows))
+            swap = None if _canceled(detail) else _swap(e, isin, rows)
+            if swap is not None and swaps is not None:
+                swaps.append(swap)
             continue
         if adds_shares(e):
             if _canceled(detail):
@@ -405,10 +406,12 @@ def _add_shares(trades: dict[str, list[dict]], isin: str, event: dict, rows: dic
     )
 
 
-def _swap(event: dict, isin: str, rows: dict[str, str]) -> dict:
+def _swap(event: dict, isin: str, rows: dict[str, str]) -> dict | None:
+    """A swap's units, or None in a layout without them: left unmapped, as every swap was before 0.3.4, and a
+    position it leaves short fails check_trades_add_up."""
     removed, added = rows.get(SHARES_REMOVED), rows.get(SHARES_ADDED)
     if removed is None or added is None:
-        raise BankSyncError(f"Trade Republic sent a {SWAP_SUBTITLE} without units removed and added (rows: {_row_names(rows)}); nothing was imported")
+        return None
     return {
         "id": event["id"],
         "isin": isin,
@@ -456,12 +459,14 @@ def apply_swaps(trades: dict[str, list[dict]], swaps: list[dict], held: dict[str
     Trade Republic lists a swap under each ISIN (pytr #394), or under one of them only. The old security is the one
     listed whose trades up to the swap come to the units removed, or else the one position no longer held whose
     trades come to exactly those units; the new one is the other listed, or else the one held position whose trades
-    fall short by exactly the units added. A swap that is not unit for unit (a reverse split,
-    a merger) stays unmapped, and one that can't be paired fails the sync.
+    fall short by exactly the units added, or else the one sold-out position whose trades sell exactly those units.
+    A swap that is not unit for unit (a reverse split, a merger), or that can't be paired, stays unmapped, as before
+    swaps were read: a held position it leaves short then fails check_trades_add_up.
     """
     groups: dict[tuple, list[dict]] = {}
     for swap in swaps:
-        groups.setdefault((swap["timestamp"], swap["removed"], swap["added"]), []).append(swap)
+        # By day: the two events of one swap need not carry the same second.
+        groups.setdefault((swap["date"], swap["removed"], swap["added"]), []).append(swap)
     for (_, removed, added), listed in sorted(groups.items(), key=lambda item: item[0][0]):
         if not _close(removed, added):
             continue
@@ -473,10 +478,13 @@ def apply_swaps(trades: dict[str, list[dict]], swaps: list[dict], held: dict[str
         new = [i for i in sorted(isins) if i not in old] or [
             i for i, units in sorted(held.items()) if i not in old and _close(units - _units(trades.get(i, [])), added)
         ]
+        if not new:
+            # Sold out since: its trades sell the units the swap brought.
+            new = [i for i in sorted(trades) if i not in old and i not in held and i not in isins and _close(-_units(trades[i]), added)]
         if len(old) != 1 or len(new) != 1:
-            raise BankSyncError(
-                f"Trade Republic sent a {SWAP_SUBTITLE} of securities this plugin could not pair with its old and new position; nothing was imported"
-            )
+            # Unmapped, as before swaps were read: a held position this leaves
+            # short fails its own check, naming the sold-out positions' events.
+            continue
         sold = _units(trades[old[0]], swap)
         price = format(_average_price(trades[old[0]]).quantize(MICRO, rounding=ROUND_HALF_UP).normalize(), "f")
         day = swap["date"].isoformat()

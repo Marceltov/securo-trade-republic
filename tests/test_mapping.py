@@ -724,10 +724,44 @@ class Swaps(unittest.TestCase):
         self.assertEqual([t["kind"] for t in trades[NEW_ISIN]], ["buy"])
         m.check_trades_add_up([{"isin": NEW_ISIN, "quantity": "1.5"}], trades, [])
 
-    def test_without_a_position_to_pair_with_the_sync_fails(self):
-        with self.assertRaises(c.BankSyncError) as caught:
-            self.swap(both_listed=False, held="2")
-        self.assertIn("Tausch", str(caught.exception))
+    def test_a_swap_without_a_position_to_pair_with_stays_unmapped(self):
+        # As before 0.3.4: no trades added, and a held position that doesn't add up fails on its own check.
+        trades = self.swap(both_listed=False, held="2")
+        self.assertNotIn(NEW_ISIN, trades)
+        self.assertEqual([t["kind"] for t in trades[ISIN]], ["buy", "buy"])
+
+    def test_a_new_position_sold_out_since_is_paired_too(self):
+        # Swapped, then the new position sold: it syncs today, and must still sync.
+        events = [
+            trade_event("b1", "ORDER_EXECUTED", -150.0),
+            split_event("t-old", subtitle="Tausch"),
+            {**trade_event("s1", "ORDER_EXECUTED", 180.0, ts="2020-09-01T09:00:00.000+0000")},
+        ]
+        details = {"b1": old_detail("1,5", "100,00", "0"), "t-old": swap_detail("1.5"), "s1": old_detail("1,5", "120,00", "0", isin=NEW_ISIN)}
+        swaps = []
+        trades = m.trade_rows(events, details, SALT, swaps=swaps)
+        m.apply_swaps(trades, swaps, {}, SALT)
+        self.assertEqual([t["kind"] for t in trades[NEW_ISIN]], ["sell", "buy"])
+        closed = m.closed_holding_rows(trades, events, SALT, held=set())
+        self.assertEqual(sorted(r["isin"] for r in closed), [ISIN, NEW_ISIN])
+        self.assertLess(abs(securo_replay(trades[NEW_ISIN])["realized"] - Decimal("30")), Decimal("0.01"))
+
+    def test_both_events_on_one_day_at_different_times_are_one_swap(self):
+        events = [trade_event("b1", "ORDER_EXECUTED", -150.0), split_event("t-old", subtitle="Tausch")]
+        events.append(split_event("t-new", subtitle="Tausch", isin=NEW_ISIN, ts="2020-06-01T06:00:07.000+0000"))
+        details = {"b1": old_detail("1,5", "100,00", "0"), "t-old": swap_detail("1.5"), "t-new": swap_detail("1.5", isin=NEW_ISIN)}
+        swaps = []
+        trades = m.trade_rows(events, details, SALT, swaps=swaps)
+        m.apply_swaps(trades, swaps, {NEW_ISIN: Decimal("1.5")}, SALT)
+        self.assertEqual([t["kind"] for t in trades[NEW_ISIN]], ["buy"])
+        self.assertEqual([t["kind"] for t in trades[ISIN]], ["buy", "sell"])
+
+    def test_a_swap_in_a_layout_not_known_stays_unmapped(self):
+        # 0.3.3 ignored every Tausch; one without the two unit rows must not fail a sync that works today.
+        detail = split_detail("1.5", kind="Tausch")
+        swaps = []
+        trades = m.trade_rows([split_event("t", subtitle="Tausch")], {"t": detail}, SALT, swaps=swaps)
+        self.assertEqual((trades, swaps), ({}, []))
 
     def test_a_swap_that_is_not_unit_for_unit_stays_unmapped(self):
         trades = self.swap(added="0.15")
